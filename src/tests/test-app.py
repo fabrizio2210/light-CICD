@@ -1,6 +1,9 @@
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
+from pathlib import Path
 import logging
+import tempfile
 import time
 import json
 import sys
@@ -535,6 +538,50 @@ class TestAPI_ExecutionAsUser(unittest.TestCase):
     # try: self.assertEqual(json.loads(rv.data.decode("utf-8")), { "executions" : [ ] })
     # except AssertionError as e: self.verificationErrors.append(str(e) + "Line: " + str(sys.exc_info()[2].tb_lineno)) 
 
+
+
+class TestExecutionRetention(unittest.TestCase):
+
+  def test_retention_cleanup_continues_after_delete_failure(self):
+    from models.execution import ExecutionModel
+    from models.main_setting import MainSettingModel
+    from models.project_setting_map import ProjectSettingMap
+
+    executions = [
+      SimpleNamespace(id=1, start_time=300),
+      SimpleNamespace(id=2, start_time=200),
+      SimpleNamespace(id=3, start_time=100),
+    ]
+    keep_two = SimpleNamespace(value=2)
+    deleted = []
+
+    def delete_execution(execution_id, project_id):
+      deleted.append((execution_id, project_id))
+      if execution_id == 2:
+        raise ValueError("Impossible to delete old execution")
+
+    with patch.object(ExecutionModel, "find_executions_by_project_id", return_value=executions), \
+         patch.object(ProjectSettingMap, "get_project_setting_by_name", return_value=None), \
+         patch.object(MainSettingModel, "get_setting_by_name", return_value=[keep_two]), \
+         patch.object(ExecutionModel, "delete_by_id_and_project_id", side_effect=delete_execution):
+      ExecutionModel.keepLastExecutions(7)
+
+    self.assertEqual(deleted, [(2, 7), (3, 7)])
+
+  def test_explicit_delete_still_reports_failure(self):
+    from models.execution import ExecutionModel
+
+    previous_projects_dir = ExecutionModel.projects_dir
+    with tempfile.TemporaryDirectory() as projects_dir:
+      ExecutionModel.projects_dir = projects_dir
+      try:
+        execution_dir = Path(projects_dir) / "7" / "00000000000000000001"
+        execution_dir.mkdir(parents=True)
+        with patch("models.execution.shutil.rmtree", side_effect=OSError("delete failed")):
+          with self.assertRaises(ValueError):
+            ExecutionModel.delete_by_id_and_project_id(1, 7)
+      finally:
+        ExecutionModel.projects_dir = previous_projects_dir
 
 
 if __name__ == '__main__':

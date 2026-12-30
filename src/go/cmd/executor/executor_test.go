@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	epb "github.com/fabrizio2210/light-CICD/src/go/internal/proto/executor"
@@ -107,8 +110,21 @@ func TestHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
+type trackingWriteCloser struct {
+	bytes.Buffer
+	closeCalls int
+	closeErr   error
+}
+
+func (w *trackingWriteCloser) Close() error {
+	w.closeCalls++
+	return w.closeErr
+}
+
 type fakeDocker struct {
-	arg *epb.Execution
+	arg    *epb.Execution
+	output io.WriteCloser
+	runErr error
 }
 
 func (d *fakeDocker) ProjectDir(e *epb.Execution) string {
@@ -127,19 +143,26 @@ func (d *fakeDocker) ExecDir(e *epb.Execution) string {
 	return ""
 }
 
-func (d *fakeDocker) Output(e *epb.Execution) (io.Writer, error) {
-	return os.Stdout, nil
+func (d *fakeDocker) Output(e *epb.Execution) (io.WriteCloser, error) {
+	if d.output != nil {
+		return d.output, nil
+	}
+	return &trackingWriteCloser{}, nil
 }
 
 func (d *fakeDocker) Run(e *epb.Execution, out io.Writer, fs Writer) (*exec.Cmd, error) {
 	d.arg = e
+	if d.runErr != nil {
+		return nil, d.runErr
+	}
 	cmd := exec.Command("echo")
+	cmd.Stdout = out
 	cmd.Start()
 	return cmd, nil
 }
 
-func TestWaitForJob(t *testing.T) {
-	inputExecution := &epb.Execution{
+func testExecution() *epb.Execution {
+	return &epb.Execution{
 		Id:        proto.String("123"),
 		ProjectId: proto.String("222"),
 		EnvironmentVariable: []*epb.EnvironmentVariable{
@@ -149,21 +172,125 @@ func TestWaitForJob(t *testing.T) {
 			},
 		},
 	}
+}
+
+func queueTestExecution(t *testing.T, inputExecution *epb.Execution) {
+	t.Helper()
 	var redisMock redismock.ClientMock
 	rediswrapper.RedisClient, redisMock = redismock.NewClientMock()
 	text, err := prototext.Marshal(inputExecution)
 	if err != nil {
-		t.Errorf("Error during proto conversion: %v", err)
+		t.Fatalf("Error during proto conversion: %v", err)
 	}
 	redisMock.ExpectBLPop(0, "executions").SetVal([]string{"executions", string(text)})
-	fakeInterface := &fakeDocker{}
+	t.Cleanup(func() {
+		if err := redisMock.ExpectationsWereMet(); err != nil {
+			t.Errorf("Unmet Redis expectations: %v", err)
+		}
+	})
+}
+
+func TestWaitForJob(t *testing.T) {
+	inputExecution := testExecution()
+	queueTestExecution(t, inputExecution)
+	output := &trackingWriteCloser{}
+	fakeInterface := &fakeDocker{output: output}
 	fakeWriter := &fakeWriter{}
-	err = WaitForJob(context.Background(), fakeInterface, fakeWriter)
+	err := WaitForJob(context.Background(), fakeInterface, fakeWriter)
 	if err != nil {
 		t.Errorf("Error during execution of WaitForJob: %v", err)
 	}
 	diff := cmp.Diff(fakeInterface.arg, inputExecution, protocmp.Transform())
 	if diff != "" {
 		t.Errorf("Argument passed to WaitForJob is different: %v", diff)
+	}
+	if output.closeCalls != 1 {
+		t.Errorf("Expected output writer to be closed once, got %d", output.closeCalls)
+	}
+	if got := output.String(); got == "" {
+		t.Errorf("Expected child output to be written before closing the writer")
+	}
+}
+
+func TestWaitForJobClosesOutputOnRunError(t *testing.T) {
+	inputExecution := testExecution()
+	queueTestExecution(t, inputExecution)
+	runErr := errors.New("run failed")
+	output := &trackingWriteCloser{}
+	fakeInterface := &fakeDocker{output: output, runErr: runErr}
+
+	err := WaitForJob(context.Background(), fakeInterface, &fakeWriter{})
+
+	if !errors.Is(err, runErr) {
+		t.Fatalf("Expected run error, got %v", err)
+	}
+	if output.closeCalls != 1 {
+		t.Errorf("Expected output writer to be closed once, got %d", output.closeCalls)
+	}
+}
+
+func TestWaitForJobReturnsCloseError(t *testing.T) {
+	inputExecution := testExecution()
+	queueTestExecution(t, inputExecution)
+	closeErr := errors.New("close failed")
+	output := &trackingWriteCloser{closeErr: closeErr}
+	fakeInterface := &fakeDocker{output: output}
+
+	err := WaitForJob(context.Background(), fakeInterface, &fakeWriter{})
+
+	if !errors.Is(err, closeErr) {
+		t.Fatalf("Expected close error, got %v", err)
+	}
+	if output.closeCalls != 1 {
+		t.Errorf("Expected output writer to be closed once, got %d", output.closeCalls)
+	}
+}
+
+func TestWaitForJobJoinsRunAndCloseErrors(t *testing.T) {
+	inputExecution := testExecution()
+	queueTestExecution(t, inputExecution)
+	runErr := errors.New("run failed")
+	closeErr := errors.New("close failed")
+	output := &trackingWriteCloser{closeErr: closeErr}
+	fakeInterface := &fakeDocker{output: output, runErr: runErr}
+
+	err := WaitForJob(context.Background(), fakeInterface, &fakeWriter{})
+
+	if !errors.Is(err, runErr) || !errors.Is(err, closeErr) {
+		t.Fatalf("Expected both run and close errors, got %v", err)
+	}
+	if output.closeCalls != 1 {
+		t.Errorf("Expected output writer to be closed once, got %d", output.closeCalls)
+	}
+}
+
+func TestDockerOutputCreatesWritableFile(t *testing.T) {
+	projectsDir := t.TempDir()
+	runner := &Docker{projects_dir: projectsDir}
+	input := &epb.Execution{
+		Id:        proto.String("00000000000000000123"),
+		ProjectId: proto.String("222"),
+	}
+	if err := os.MkdirAll(runner.ExecDir(input), 0o755); err != nil {
+		t.Fatalf("Failed to create execution directory: %v", err)
+	}
+
+	output, err := runner.Output(input)
+	if err != nil {
+		t.Fatalf("Output returned error: %v", err)
+	}
+	if _, err := output.Write([]byte("build output")); err != nil {
+		t.Fatalf("Write returned error: %v", err)
+	}
+	if err := output.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(runner.ExecDir(input), "output"))
+	if err != nil {
+		t.Fatalf("Failed to read output file: %v", err)
+	}
+	if string(data) != "build output" {
+		t.Fatalf("Unexpected output file content: %q", data)
 	}
 }

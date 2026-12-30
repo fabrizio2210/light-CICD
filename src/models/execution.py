@@ -294,7 +294,14 @@ class ExecutionModel():
     if number_of_executions_to_keep:
       for e in real_executions[number_of_executions_to_keep[0].value-1:]:
         logging.info("Deleting %d execution of %d.", e.id, project_id)
-        cls.delete_by_id_and_project_id(e.id, project_id)
+        try:
+          cls.delete_by_id_and_project_id(e.id, project_id)
+        except Exception:
+          logging.exception(
+            "Unable to delete old execution %s of project %s; continuing cleanup.",
+            e.id,
+            project_id,
+          )
 
   @classmethod
   def set_projects_dir(cls, projects_dir):

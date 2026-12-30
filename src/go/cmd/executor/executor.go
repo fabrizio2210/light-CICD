@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,7 +23,7 @@ type Executor interface {
 	ProjectRepoDir(*epb.Execution) string
 	CentralRepoDir() string
 	ExecDir(*epb.Execution) string
-	Output(*epb.Execution) (io.Writer, error)
+	Output(*epb.Execution) (io.WriteCloser, error)
 }
 
 type Docker struct {
@@ -47,7 +48,7 @@ func (d *Docker) ExecDir(e *epb.Execution) string {
 	return fmt.Sprintf("%s/%s", d.ProjectDir(e), e.GetId())
 }
 
-func (d *Docker) Output(e *epb.Execution) (io.Writer, error) {
+func (d *Docker) Output(e *epb.Execution) (io.WriteCloser, error) {
 	f, err := os.Create(d.ExecDir(e) + "/output")
 	if err != nil {
 		return nil, err
@@ -108,7 +109,7 @@ func (d *Docker) Run(e *epb.Execution, output io.Writer, file Writer) (*exec.Cmd
 	return cmd, err
 }
 
-func WaitForJob(ctx context.Context, executor Executor, fs Writer) error {
+func WaitForJob(ctx context.Context, executor Executor, fs Writer) (retErr error) {
 	e, err := rediswrapper.WaitFor(ctx, "executions")
 	if err != nil {
 		log.Fatalf("Error: %v\n", err)
@@ -141,6 +142,14 @@ func WaitForJob(ctx context.Context, executor Executor, fs Writer) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if closeErr := output.Close(); closeErr != nil {
+			retErr = errors.Join(
+				retErr,
+				fmt.Errorf("close output for execution %s: %w", execution.GetId(), closeErr),
+			)
+		}
+	}()
 	cmd, err := executor.Run(execution, output, fs)
 	if err != nil {
 		return err
